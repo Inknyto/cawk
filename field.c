@@ -947,8 +947,13 @@ sc_parse_field(long up_to,	/* parse only up to this field number */
  * comma_parse_field --- CSV parsing same as BWK awk.
  *
  * This is called both from get_field() and from do_split()
- * via (*parse_field)().  This variation is for when FS is a comma,
- * we do very basic CSV parsing, the same as BWK awk.
+ * via (*parse_field)().  This does very basic CSV parsing, the same as
+ * BWK awk.  The field delimiter defaults to a comma but, as a gawk
+ * extension, it can be changed to any single character via FS, so that
+ * semicolon- or tab-separated files (etc.) can also be parsed in CSV mode.
+ * A default (single space) FS keeps the RFC-compliant comma; a value that
+ * is not a single character cannot be a CSV delimiter and is rejected with
+ * a warning, falling back to a comma.
  */
 
 static long
@@ -963,12 +968,32 @@ comma_parse_field(long up_to,	/* parse only up to this field number */
 	bool in_middle ATTRIBUTE_UNUSED)
 {
 	char *scan = *buf;
-	static const char comma = ',';
+	char comma = ',';	/* the CSV delimiter; comma unless FS says otherwise */
 	long nf = parse_high_water;
 	char *end = scan + len;
 
 	static char *newfield = NULL;
 	static size_t buflen = 0;
+
+	/*
+	 * Derive the delimiter from FS.  A single non-space character is used
+	 * as-is; the default (a single space) keeps the comma; anything else
+	 * (the empty string, a multi-character string, or a regexp) cannot be
+	 * a CSV delimiter, so warn once and keep the comma.
+	 */
+	if (fs != NULL && fs->stlen == 1 && (fs->flags & REGEX) == 0) {
+		if (fs->stptr[0] != ' ')
+			comma = fs->stptr[0];
+	} else if (fs != NULL && (fs->stlen > 1 || (fs->flags & REGEX) != 0)) {
+		static bool warned = false;
+
+		if (! warned) {
+			warned = true;
+			warning(_("--csv: FS must be a single character; "
+				  "ignoring `%.*s' and using a comma"),
+				(int) fs->stlen, fs->stptr);
+		}
+	}
 
 	if (newfield == NULL) {
 		emalloc(newfield, char *, BUFSIZ);
@@ -1517,16 +1542,20 @@ static void
 set_parser(parse_field_func_t func)
 {
 	/*
-	 * Setting FS does nothing if CSV mode, warn in that case,
-	 * but don't warn on first call which happens at initialization.
+	 * In CSV mode the parser is always comma_parse_field; the actual
+	 * delimiter is taken from FS at parse time (see comma_parse_field),
+	 * so an assignment to FS is honored and must not switch the parser.
+	 * FIELDWIDTHS and FPAT, however, still have no effect.  Don't warn on
+	 * the first call, which happens at initialization.
 	 */
 	static bool first_time = true;
 	static bool warned = false;
 
 	if (! first_time && do_csv) {
-		if (! warned) {
+		if ((func == fw_parse_field || func == fpat_parse_field)
+		    && ! warned) {
 			warned = true;
-			warning(_("assignment to FS/FIELDWIDTHS/FPAT has no effect when using --csv"));
+			warning(_("assignment to FIELDWIDTHS/FPAT has no effect when using --csv"));
 		}
 		return;
 	}
