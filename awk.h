@@ -1632,6 +1632,7 @@ extern struct extension *extension_list;
 /* field.c */
 extern void init_fields(void);
 extern void init_csv_fields(void);
+extern void set_csv_headers(void);
 extern void set_record(const char *buf, size_t cnt, const awk_fieldwidth_info_t *);
 extern void reset_record(void);
 extern void rebuild_record(void);

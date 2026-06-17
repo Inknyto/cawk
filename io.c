@@ -590,6 +590,13 @@ inrec(IOBUF *iop, int *errcode)
 		set_record(begin, cnt, field_width);
 		if (*errcode > 0)
 			retval = false;
+		else if (do_csv && FNR == 1)
+			/*
+			 * In CSV mode the first record of each file is a
+			 * header line: assign a variable per column so that
+			 * columns can be accessed by name (e.g. $name).
+			 */
+			set_csv_headers();
 	}
 
 	return retval;
