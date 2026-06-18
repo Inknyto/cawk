@@ -1,0 +1,349 @@
+From cf41262df8d6bff659bc4ad3dc8d4d1aab648a13 Mon Sep 17 00:00:00 2001
+From: Inknyto <nytosene@gmail.com>
+Date: Thu, 18 Jun 2026 20:28:08 +0000
+Subject: [PATCH gawk v1 3/3] Implemented better variable collision handling
+
+---
+ field.c         | 222 +++++++++++++++++++++++++++++++++++++-----------
+ main.c          |   6 ++
+ test/badargs.ok |   2 +
+ test/csvodd.ok  |   1 +
+ 4 files changed, 180 insertions(+), 51 deletions(-)
+
+diff --git a/field.c b/field.c
+index 2c9f410..a591676 100644
+--- a/field.c
++++ b/field.c
+@@ -127,34 +127,42 @@ init_csv_fields(void)
+  * CSV header support (the gawk --csv / -k extension).
+  *
+  * When CSV mode is active, the first record of each input file (FNR == 1) is
+- * treated as a header line.  For every column we create (or update) an awk
+- * scalar variable whose name is the column's header and whose value is the
+- * column's 1-based number.  This lets a program refer to a column by name,
+- * e.g. `$name', because evaluating `$name' uses the numeric value of `name'
+- * as the field index.  The header record itself is left untouched and is
+- * still presented to the program's rules.
++ * treated as a header line.  For every column we create an awk scalar
++ * variable whose name is the column's header and whose value is the column's
++ * 1-based number.  This lets a program refer to a column by name, e.g.
++ * `$name', because evaluating `$name' uses the numeric value of `name' as the
++ * field index.  The header record itself is left untouched and is still
++ * presented to the program's rules.
+  *
+- * Header text that is not a valid awk identifier is sanitized: characters
+- * that may not appear in an identifier become `_', and a name that is empty
+- * or begins with a digit gets a leading `_'.
++ * Header text that is not a valid awk identifier is sanitized (characters
++ * that may not appear in an identifier become `_'; a name that is empty or
++ * begins with a digit gets a leading `_') and a warning is issued.
+  *
+- * Collisions: a header maps to a variable that already has a value -- a -v
+- * assignment, a special variable, an array or a function -- would clobber
+- * data the user cares about.  In that case we warn and assign the column to
+- * the same name prefixed with a single `_' (so `a' becomes `_a'), overwriting
+- * that fallback if it too already exists.  A name that was merely *referenced*
+- * in the program (and is therefore still undefined, a Node_var_new) is not a
+- * collision; that is what makes `gawk -k '{print $a}'` work.
++ * Two kinds of name clashes are resolved differently:
+  *
+- * We remember every name we install so that processing the header of a later
+- * file does not mistake our own variables for pre-existing ones.
++ *   * Collision with an *existing* variable -- a -v assignment, a special
++ *     variable, an array or a function -- would clobber data the user cares
++ *     about.  We avoid it by prefixing the name with a single `_' (so `a'
++ *     becomes `_a').  A name that was merely *referenced* in the program (and
++ *     is therefore still undefined) is not a collision; that is what makes
++ *     `gawk -k '{print $a}'` work.
++ *
++ *   * Duplicate header names within the same file get a trailing `_N' that
++ *     counts up: for the header `a,b,b' the second `b' becomes `b_1', a third
++ *     would become `b_2', and so on.  The same trailing-`_N' scheme breaks any
++ *     residual tie, so a `_'-prefixed name that itself collides with an
++ *     existing `_b' becomes `_b_1'.
++ *
++ * We remember every variable we install for the current file so that (a) the
++ * trailing-`_N' duplicate logic can see them, and (b) they can be cleared when
++ * the next file's header is processed (each file starts with a clean slate).
+  */
+ 
+-static char **csv_header_vars = NULL;	/* names we have installed */
++static char **csv_header_vars = NULL;	/* names installed for the current file */
+ static long csv_header_count = 0;
+ static long csv_header_alloc = 0;
+ 
+-/* csv_header_is_ours --- true if NAME was installed by the CSV header code */
++/* csv_header_is_ours --- true if NAME was installed for the current file */
+ 
+ static bool
+ csv_header_is_ours(const char *name)
+@@ -184,10 +192,10 @@ csv_header_remember(const char *name)
+ 	csv_header_count++;
+ }
+ 
+-/* csv_header_collision --- true if NAME is already a defined variable */
++/* csv_var_defined --- true if NAME is currently a variable with a value */
+ 
+ static bool
+-csv_header_collision(const char *name)
++csv_var_defined(const char *name)
+ {
+ 	NODE *r = lookup(name);
+ 
+@@ -200,20 +208,74 @@ csv_header_collision(const char *name)
+ 	return true;			/* assigned scalar, array, function, ... */
+ }
+ 
++/* csv_script_var_exists --- true if NAME is a variable we did not create
++ *
++ * This is the "collision with an existing variable" test that triggers the
++ * `_' prefix.  Variables we installed for the current header do not count.
++ */
++
++static bool
++csv_script_var_exists(const char *name)
++{
++	return csv_var_defined(name) && ! csv_header_is_ours(name);
++}
++
++/* csv_name_taken --- true if NAME cannot be used as-is for a new column */
++
++static bool
++csv_name_taken(const char *name)
++{
++	return csv_header_is_ours(name) || csv_var_defined(name);
++}
++
++/* csv_clear_var --- reset variable NAME to the undefined state */
++
++static void
++csv_clear_var(const char *name)
++{
++	NODE *var = lookup(name);
++
++	if (var != NULL && var->type == Node_var) {
++		unref(var->var_value);
++		var->var_value = dupnode(Nnull_string);
++	}
++}
++
++/* csv_clear_previous_headers --- forget (and undefine) the prior file's columns */
++
++static void
++csv_clear_previous_headers(void)
++{
++	long i;
++
++	for (i = 0; i < csv_header_count; i++) {
++		csv_clear_var(csv_header_vars[i]);
++		efree(csv_header_vars[i]);
++	}
++	csv_header_count = 0;
++}
++
+ /* csv_sanitize_name --- turn header text into a valid awk identifier
+  *
+- * Returns a malloc'd NUL-terminated string the caller must efree().
++ * Returns a malloc'd NUL-terminated string the caller must efree().  The flag
++ * out-parameters report why (if at all) the text had to be altered, so the
++ * caller can warn about it.
+  */
+ 
+ static char *
+-csv_sanitize_name(const char *hdr, size_t len)
++csv_sanitize_name(const char *hdr, size_t len,
++		bool *is_empty, bool *leading_digit, bool *has_special)
+ {
+ 	char *buf;
+ 	size_t i, j;
+ 	bool need_underscore;
+ 
++	*is_empty = (len == 0);
++	*leading_digit = (len > 0 && hdr[0] >= '0' && hdr[0] <= '9');
++	*has_special = false;
++
+ 	/* an identifier must start with a letter or `_', never a digit */
+-	need_underscore = (len == 0 || (hdr[0] >= '0' && hdr[0] <= '9'));
++	need_underscore = (*is_empty || *leading_digit);
+ 
+ 	emalloc(buf, char *, len + 2);	/* +1 for a leading `_', +1 for NUL */
+ 	j = 0;
+@@ -222,7 +284,12 @@ csv_sanitize_name(const char *hdr, size_t len)
+ 	for (i = 0; i < len; i++) {
+ 		unsigned char c = (unsigned char) hdr[i];
+ 
+-		buf[j++] = is_identchar(c) ? (char) c : '_';
++		if (is_identchar(c))
++			buf[j++] = (char) c;
++		else {
++			buf[j++] = '_';
++			*has_special = true;
++		}
+ 	}
+ 	buf[j] = '\0';
+ 	return buf;
+@@ -252,6 +319,53 @@ csv_assign_var(const char *name, long colnum)
+ 		var->var_assign();
+ }
+ 
++/* csv_resolve_name --- pick the final variable name for one column
++ *
++ * BASE is the sanitized header.  Returns a malloc'd name the caller efree()s.
++ * Applies the `_' prefix for a collision with an existing variable, then a
++ * trailing `_N' for duplicate headers or any remaining clash, warning as it
++ * goes.  COL is the column number and ORIG/ORIGLEN the raw header text, both
++ * only used for the warning messages.
++ */
++
++static char *
++csv_resolve_name(const char *base, long col, const char *orig, size_t origlen)
++{
++	char *candidate;
++	char *final;
++	long n;
++
++	/* `_' prefix when BASE clashes with a variable we did not create */
++	if (csv_script_var_exists(base)) {
++		emalloc(candidate, char *, strlen(base) + 2);
++		candidate[0] = '_';
++		strcpy(candidate + 1, base);
++
++		warning(_("csv: header `%.*s' (column %ld) collides with an "
++			  "existing variable; using `%s'"),
++			(int) origlen, orig, col, candidate);
++	} else {
++		emalloc(candidate, char *, strlen(base) + 1);
++		strcpy(candidate, base);
++	}
++
++	/* trailing `_N' for a duplicate header or any leftover clash */
++	emalloc(final, char *, strlen(candidate) + 1);
++	strcpy(final, candidate);
++	for (n = 1; csv_name_taken(final); n++) {
++		efree(final);
++		emalloc(final, char *, strlen(candidate) + 24);
++		sprintf(final, "%s_%ld", candidate, n);
++	}
++
++	if (strcmp(final, candidate) != 0)
++		warning(_("csv: duplicate header `%.*s' (column %ld); using `%s'"),
++			(int) origlen, orig, col, final);
++
++	efree(candidate);
++	return final;
++}
++
+ /* set_csv_headers --- assign column-name variables from the header record */
+ 
+ void
+@@ -259,36 +373,42 @@ set_csv_headers(void)
+ {
+ 	long col;
+ 
++	/* a new file starts fresh: undefine the previous file's column vars */
++	csv_clear_previous_headers();
++
+ 	/* force the record to be split into fields, setting NF */
+ 	(void) get_field(UNLIMITED - 1, NULL);
+ 
+ 	for (col = 1; col <= NF; col++) {
+ 		NODE *f = force_string(fields_arr[col]);
+-		char *cand = csv_sanitize_name(f->stptr, f->stlen);
+-
+-		if (csv_header_is_ours(cand)) {
+-			/* one of our own variables from an earlier file: update */
+-			csv_assign_var(cand, col);
+-		} else if (csv_header_collision(cand)) {
+-			char *alt;
+-
+-			emalloc(alt, char *, strlen(cand) + 2);
+-			alt[0] = '_';
+-			strcpy(alt + 1, cand);
+-
+-			warning(_("csv: header `%s' collides with an existing "
+-				  "variable; assigning column %ld to `%s' instead"),
+-				cand, col, alt);
+-
+-			csv_assign_var(alt, col);
+-			csv_header_remember(alt);
+-			efree(alt);
+-		} else {
+-			csv_assign_var(cand, col);
+-			csv_header_remember(cand);
+-		}
+-
+-		efree(cand);
++		bool is_empty, leading_digit, has_special;
++		char *base;
++		char *name;
++
++		base = csv_sanitize_name(f->stptr, f->stlen,
++				&is_empty, &leading_digit, &has_special);
++
++		/* warn about headers that are not valid identifiers */
++		if (is_empty)
++			warning(_("csv: column %ld has an empty header; using `%s'"),
++				col, base);
++		else if (leading_digit)
++			warning(_("csv: header `%.*s' (column %ld) starts with a "
++				  "digit; using `%s'"),
++				(int) f->stlen, f->stptr, col, base);
++		else if (has_special)
++			warning(_("csv: header `%.*s' (column %ld) contains "
++				  "characters not allowed in a variable name; "
++				  "using `%s'"),
++				(int) f->stlen, f->stptr, col, base);
++
++		name = csv_resolve_name(base, col, f->stptr, f->stlen);
++
++		csv_assign_var(name, col);
++		csv_header_remember(name);
++
++		efree(name);
++		efree(base);
+ 	}
+ }
+ 
+diff --git a/main.c b/main.c
+index 17c0b74..ed46f42 100644
+--- a/main.c
++++ b/main.c
+@@ -1,3 +1,4 @@
++// ~/Documents/git/awk_with_columns/gawk/main.c 18 Jun 2026 at 10:37:10 AM
+ /*
+  * main.c -- Code generator and main program for gawk.
+  */
+@@ -654,6 +655,11 @@ By default it reads standard input and writes standard output.\n\n"), fp);
+ 	fprintf(fp, _("Examples:\n\t%s '{ sum += $1 }; END { print sum }' file\n\
+ \t%s -F: '{ print $1 }' /etc/passwd\n"), myname, myname);
+ 
++
++	/* By Inknyto */
++	fprintf(fp, _("\t%s --csv '$customer_id == 5 { sum += $amount }; END { print sum }' file.csv\n\
++\t%s -kF';' '{ print $name,$age }' file.csv\n"), myname, myname);
++
+ 	fflush(fp);
+ 
+ 	if (ferror(fp)) {
+diff --git a/test/badargs.ok b/test/badargs.ok
+index e9a1eac..7040867 100644
+--- a/test/badargs.ok
++++ b/test/badargs.ok
+@@ -53,3 +53,5 @@ By default it reads standard input and writes standard output.
+ Examples:
+ 	gawk '{ sum += $1 }; END { print sum }' file
+ 	gawk -F: '{ print $1 }' /etc/passwd
++	gawk --csv '$customer_id == 5 { sum += $amount }; END { print sum }' file.csv
++	gawk -kF';' '{ print $name,$age }' file.csv
+diff --git a/test/csvodd.ok b/test/csvodd.ok
+index cf9c44a..28611d5 100644
+--- a/test/csvodd.ok
++++ b/test/csvodd.ok
+@@ -1,3 +1,4 @@
++gawk: (FILENAME=- FNR=1) warning: csv: header `Normal record' (column 1) contains characters not allowed in a variable name; using `Normal_record'
+ <Normal record><\n>
+ <Normal record>
+ <a,b,c,d><\n>
+-- 
+2.54.0
+

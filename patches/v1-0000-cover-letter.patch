@@ -1,0 +1,78 @@
+From cf41262df8d6bff659bc4ad3dc8d4d1aab648a13 Mon Sep 17 00:00:00 2001
+From: Inknyto <nytosene@gmail.com>
+Date: Thu, 18 Jun 2026 20:37:59 +0000
+Subject: [PATCH gawk v1 0/3] csv: access columns by header name and allow other delimiters
+
+Hello,
+
+This series extends gawk's CSV mode (--csv / -k) with two related,
+backward-compatible features that make ad-hoc CSV processing much more
+ergonomic.  All changes are inert unless --csv is in effect.
+
+1. Access columns by header name
+   The first record of each input file is treated as a header line.  For
+   every column we define a scalar variable named after the column header
+   whose value is the column's 1-based number.  Because `$expr' uses the
+   numeric value of `expr' as a field index, this lets a program say
+   `$amount' instead of `$3':
+
+       gawk --csv '$customer_id == 5 { sum += $amount } END { print sum }' f.csv
+
+   The header record is not consumed; it is still presented to the rules so
+   the user decides whether to skip it (FNR>1) or use it.
+
+   Header text that is not a valid awk identifier is sanitized (non-identifier
+   characters -> `_'; a leading digit or empty name gets a leading `_') and a
+   warning is printed.  Names are resolved so that nothing is silently
+   clobbered:
+     - a header that collides with a variable that already has a value
+       (-v, a special variable, an array, a function) is prefixed with `_';
+     - duplicate headers within a file get a counting `_N' suffix
+       (a,b,b -> $b, $b_1);
+     - the two combine, so a `_'-prefixed name that still collides becomes
+       `_b_1'.
+   A name that is merely *referenced* in the program (still undefined) is not
+   treated as a collision, so `gawk -k '{print $a}'` works as expected.
+
+   Each input file re-reads its own header; the previous file's column
+   variables are cleared when the next file starts.
+
+2. Allow a configurable single-character delimiter
+   Stock --csv is fixed to a comma.  Here the delimiter is taken from FS, so
+   semicolon-, tab- or pipe-separated files parse in CSV mode too, with RFC
+   quoting still honoured:
+
+       gawk -kF';'  '{ print $name, $age }' people.scsv
+       gawk -F'\t' --csv '{ print $1, $2 }' data.tsv
+
+   A default (unset) FS keeps the comma; a multi-character/regex FS cannot be
+   a delimiter, so it warns once and falls back to a comma.  FIELDWIDTHS and
+   FPAT remain inert in CSV mode (and warn), as before.
+
+Implementation notes
+   The bulk of the work is self-contained in field.c (a new block of
+   set_csv_headers() and helpers, plus comma_parse_field() now reading the
+   delimiter from FS).  io.c calls set_csv_headers() from inrec() at FNR==1;
+   awk.h gets one prototype; main.c adds two usage examples.
+
+   Tests: csvodd.ok and badargs.ok are updated to reflect the new warning and
+   usage text.  A full `make check` passes.  A dedicated test for the new
+   behaviour and a doc/gawk.texi + NEWS update would accompany a final
+   submission; I'm happy to add them if the approach is acceptable.
+
+Inknyto (3):
+  Added header support for --csv flag
+  added FS support for --csv
+  Implemented better variable collision handling
+
+ awk.h           |   1 +
+ field.c         | 332 +++++++++++++++++++++++++++++++++++++++++++++++-
+ io.c            |   7 +
+ main.c          |   6 +
+ test/badargs.ok |   2 +
+ test/csvodd.ok  |   1 +
+ 6 files changed, 342 insertions(+), 7 deletions(-)
+
+-- 
+2.54.0
+

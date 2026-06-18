@@ -45,6 +45,13 @@ AC_CONFIG_AUX_DIR([build-aux])
 
 AM_INIT_AUTOMAKE([1.16 dist-xz dist-lzip subdir-objects])
 
+# cawk: install the program under the name `cawk' (columned awk) by default.
+# Only the *installed* name changes; the build tree and the test suite keep the
+# upstream `gawk' name, so nothing else has to be touched.  A user-supplied
+# --program-prefix / --program-suffix / --program-transform-name still wins.
+AS_IF([test "x$program_transform_name" = "xs,x,x,"],
+      [program_transform_name=s,gawk,cawk,])
+
 AC_ARG_ENABLE([lint],
 	[AS_HELP_STRING([--disable-lint],[do not compile in gawk lint checking])],
 	if test "$enableval" = no

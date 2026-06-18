@@ -1,0 +1,224 @@
+From 8a1ef7637539045208575c881828c5f5e21de85a Mon Sep 17 00:00:00 2001
+From: Inknyto <nytosene@gmail.com>
+Date: Wed, 17 Jun 2026 21:32:45 +0000
+Subject: [PATCH gawk v1 1/3] Added header support for --csv flag
+
+---
+ awk.h   |   1 +
+ field.c | 169 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ io.c    |   7 +++
+ 3 files changed, 177 insertions(+)
+
+diff --git a/awk.h b/awk.h
+index 5cb03e9..331a0cc 100644
+--- a/awk.h
++++ b/awk.h
+@@ -1632,6 +1632,7 @@ extern struct extension *extension_list;
+ /* field.c */
+ extern void init_fields(void);
+ extern void init_csv_fields(void);
++extern void set_csv_headers(void);
+ extern void set_record(const char *buf, size_t cnt, const awk_fieldwidth_info_t *);
+ extern void reset_record(void);
+ extern void rebuild_record(void);
+diff --git a/field.c b/field.c
+index 7fe19b1..9e01959 100644
+--- a/field.c
++++ b/field.c
+@@ -123,6 +123,175 @@ init_csv_fields(void)
+ 		parse_field = comma_parse_field;
+ }
+ 
++/*
++ * CSV header support (the gawk --csv / -k extension).
++ *
++ * When CSV mode is active, the first record of each input file (FNR == 1) is
++ * treated as a header line.  For every column we create (or update) an awk
++ * scalar variable whose name is the column's header and whose value is the
++ * column's 1-based number.  This lets a program refer to a column by name,
++ * e.g. `$name', because evaluating `$name' uses the numeric value of `name'
++ * as the field index.  The header record itself is left untouched and is
++ * still presented to the program's rules.
++ *
++ * Header text that is not a valid awk identifier is sanitized: characters
++ * that may not appear in an identifier become `_', and a name that is empty
++ * or begins with a digit gets a leading `_'.
++ *
++ * Collisions: a header maps to a variable that already has a value -- a -v
++ * assignment, a special variable, an array or a function -- would clobber
++ * data the user cares about.  In that case we warn and assign the column to
++ * the same name prefixed with a single `_' (so `a' becomes `_a'), overwriting
++ * that fallback if it too already exists.  A name that was merely *referenced*
++ * in the program (and is therefore still undefined, a Node_var_new) is not a
++ * collision; that is what makes `gawk -k '{print $a}'` work.
++ *
++ * We remember every name we install so that processing the header of a later
++ * file does not mistake our own variables for pre-existing ones.
++ */
++
++static char **csv_header_vars = NULL;	/* names we have installed */
++static long csv_header_count = 0;
++static long csv_header_alloc = 0;
++
++/* csv_header_is_ours --- true if NAME was installed by the CSV header code */
++
++static bool
++csv_header_is_ours(const char *name)
++{
++	long i;
++
++	for (i = 0; i < csv_header_count; i++)
++		if (strcmp(csv_header_vars[i], name) == 0)
++			return true;
++	return false;
++}
++
++/* csv_header_remember --- record that we have installed variable NAME */
++
++static void
++csv_header_remember(const char *name)
++{
++	if (csv_header_is_ours(name))
++		return;
++	if (csv_header_count >= csv_header_alloc) {
++		csv_header_alloc = (csv_header_alloc == 0) ? 8 : 2 * csv_header_alloc;
++		erealloc(csv_header_vars, char **,
++				csv_header_alloc * sizeof(char *));
++	}
++	emalloc(csv_header_vars[csv_header_count], char *, strlen(name) + 1);
++	strcpy(csv_header_vars[csv_header_count], name);
++	csv_header_count++;
++}
++
++/* csv_header_collision --- true if NAME is already a defined variable */
++
++static bool
++csv_header_collision(const char *name)
++{
++	NODE *r = lookup(name);
++
++	if (r == NULL)
++		return false;		/* not known at all */
++	if (r->type == Node_var_new)
++		return false;		/* referenced in the program but never set */
++	if (r->type == Node_var && var_uninitialized(r))
++		return false;		/* read at runtime but never assigned a value */
++	return true;			/* assigned scalar, array, function, ... */
++}
++
++/* csv_sanitize_name --- turn header text into a valid awk identifier
++ *
++ * Returns a malloc'd NUL-terminated string the caller must efree().
++ */
++
++static char *
++csv_sanitize_name(const char *hdr, size_t len)
++{
++	char *buf;
++	size_t i, j;
++	bool need_underscore;
++
++	/* an identifier must start with a letter or `_', never a digit */
++	need_underscore = (len == 0 || (hdr[0] >= '0' && hdr[0] <= '9'));
++
++	emalloc(buf, char *, len + 2);	/* +1 for a leading `_', +1 for NUL */
++	j = 0;
++	if (need_underscore)
++		buf[j++] = '_';
++	for (i = 0; i < len; i++) {
++		unsigned char c = (unsigned char) hdr[i];
++
++		buf[j++] = is_identchar(c) ? (char) c : '_';
++	}
++	buf[j] = '\0';
++	return buf;
++}
++
++/* csv_assign_var --- create or update scalar NAME with numeric value COLNUM */
++
++static void
++csv_assign_var(const char *name, long colnum)
++{
++	NODE *var;
++	NODE **lhs;
++	char *dupname;
++
++	emalloc(dupname, char *, strlen(name) + 1);
++	strcpy(dupname, name);
++
++	/* variable() looks NAME up or installs it, and takes ownership of dupname */
++	var = variable(0, dupname, Node_var_new);
++	if (var == NULL)	/* should not happen for a valid identifier */
++		return;
++
++	lhs = r_get_lhs(var, false);	/* promotes a Node_var_new to Node_var */
++	unref(*lhs);
++	*lhs = make_number((double) colnum);
++	if (var->type == Node_var && var->var_assign != NULL)
++		var->var_assign();
++}
++
++/* set_csv_headers --- assign column-name variables from the header record */
++
++void
++set_csv_headers(void)
++{
++	long col;
++
++	/* force the record to be split into fields, setting NF */
++	(void) get_field(UNLIMITED - 1, NULL);
++
++	for (col = 1; col <= NF; col++) {
++		NODE *f = force_string(fields_arr[col]);
++		char *cand = csv_sanitize_name(f->stptr, f->stlen);
++
++		if (csv_header_is_ours(cand)) {
++			/* one of our own variables from an earlier file: update */
++			csv_assign_var(cand, col);
++		} else if (csv_header_collision(cand)) {
++			char *alt;
++
++			emalloc(alt, char *, strlen(cand) + 2);
++			alt[0] = '_';
++			strcpy(alt + 1, cand);
++
++			warning(_("csv: header `%s' collides with an existing "
++				  "variable; assigning column %ld to `%s' instead"),
++				cand, col, alt);
++
++			csv_assign_var(alt, col);
++			csv_header_remember(alt);
++			efree(alt);
++		} else {
++			csv_assign_var(cand, col);
++			csv_header_remember(cand);
++		}
++
++		efree(cand);
++	}
++}
++
+ /* grow_fields --- acquire new fields as needed */
+ 
+ static void
+diff --git a/io.c b/io.c
+index 41252d0..91fe4d2 100644
+--- a/io.c
++++ b/io.c
+@@ -590,6 +590,13 @@ inrec(IOBUF *iop, int *errcode)
+ 		set_record(begin, cnt, field_width);
+ 		if (*errcode > 0)
+ 			retval = false;
++		else if (do_csv && FNR == 1)
++			/*
++			 * In CSV mode the first record of each file is a
++			 * header line: assign a variable per column so that
++			 * columns can be accessed by name (e.g. $name).
++			 */
++			set_csv_headers();
+ 	}
+ 
+ 	return retval;
+-- 
+2.54.0
+

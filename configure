@@ -3181,6 +3181,12 @@ test "$program_suffix" != NONE &&
 ac_script='s/[\\$]/&&/g;s/;s,x,x,$//'
 program_transform_name=`printf "%s\n" "$program_transform_name" | sed "$ac_script"`
 
+# cawk: install the program under the name `cawk' (columned awk) by default.
+# Only the *installed* name changes; the build tree and the test suite keep the
+# upstream `gawk' name.  A user-supplied --program-prefix / --program-suffix /
+# --program-transform-name still wins.  (Mirrors the snippet in configure.ac.)
+test "x$program_transform_name" = "xs,x,x," && program_transform_name=s,gawk,cawk,
+
 
 # Expand $ac_aux_dir to an absolute path.
 am_aux_dir=`cd "$ac_aux_dir" && pwd`
