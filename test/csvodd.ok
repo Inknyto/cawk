@@ -1,3 +1,4 @@
+gawk: (FILENAME=- FNR=1) warning: csv: header `Normal record' (column 1) contains characters not allowed in a variable name; using `Normal_record'
 <Normal record><\n>
 <Normal record>
 <a,b,c,d><\n>

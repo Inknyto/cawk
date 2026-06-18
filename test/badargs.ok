@@ -53,3 +53,5 @@ By default it reads standard input and writes standard output.
 Examples:
 	gawk '{ sum += $1 }; END { print sum }' file
 	gawk -F: '{ print $1 }' /etc/passwd
+	gawk --csv '$customer_id == 5 { sum += $amount }; END { print sum }' file.csv
+	gawk -kF';' '{ print $name,$age }' file.csv

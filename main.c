@@ -1,3 +1,4 @@
+// ~/Documents/git/awk_with_columns/gawk/main.c 18 Jun 2026 at 10:37:10 AM
 /*
  * main.c -- Code generator and main program for gawk.
  */
@@ -653,6 +654,11 @@ By default it reads standard input and writes standard output.\n\n"), fp);
 	/* ditto */
 	fprintf(fp, _("Examples:\n\t%s '{ sum += $1 }; END { print sum }' file\n\
 \t%s -F: '{ print $1 }' /etc/passwd\n"), myname, myname);
+
+
+	/* By Inknyto */
+	fprintf(fp, _("\t%s --csv '$customer_id == 5 { sum += $amount }; END { print sum }' file.csv\n\
+\t%s -kF';' '{ print $name,$age }' file.csv\n"), myname, myname);
 
 	fflush(fp);
 
